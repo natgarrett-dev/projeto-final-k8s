@@ -1,0 +1,2 @@
+dockerhub_user: "natgarrett"
+k8s_manifests_dir: "/home/ubuntu/kubernetes"

@@ -1,0 +1,16 @@
+plugin: amazon.aws.aws_ec2
+regions:
+  - us-east-1
+filters:
+  "tag:Environment": projeto-final
+  instance-state-name: running
+keyed_groups:
+  - key: tags.Role
+    prefix: tag_Role
+    separator: "_"
+hostnames:
+  - ip-address
+compose:
+  ansible_host: public_ip_address
+  ansible_user: "'ubuntu'"
+  ansible_ssh_private_key_file: "'~/.ssh/deployer-key'"

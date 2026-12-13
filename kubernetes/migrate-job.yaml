@@ -1,0 +1,19 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: todolist-migrate
+spec:
+  template:
+    spec:
+      containers:
+        - name: migrate
+          image: natgarrett/todolist:latest
+          imagePullPolicy: Always
+          command: ["python", "src/migrate.py"]
+          envFrom:
+            - configMapRef:
+                name: todolist-config
+            - secretRef:
+                name: todolist-secret
+      restartPolicy: Never
+  backoffLimit: 4

@@ -1,0 +1,165 @@
+---
+# ETAPA 2.1: Instalação do MicroK8s em TODOS os nós
+- name: Instalar e preparar MicroK8s em todos os nós
+  hosts: all
+  become: yes
+  tasks:
+    - name: Atualizar cache do apt e instalar dependências
+      apt:
+        name:
+          - snapd
+          - git
+          - curl
+        state: present
+        update_cache: yes
+
+    - name: Instalar MicroK8s via Snap
+      community.general.snap:
+        name: microk8s
+        classic: yes
+        channel: 1.31/stable
+
+    - name: Adicionar usuário ubuntu ao grupo microk8s
+      user:
+        name: ubuntu
+        groups: microk8s
+        append: yes
+
+    - name: Criar diretório ~/.kube para o usuário ubuntu
+      file:
+        path: /home/ubuntu/.kube
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+
+    - name: Configurar alias kubectl no .bashrc
+      lineinfile:
+        path: /home/ubuntu/.bashrc
+        line: "alias kubectl='microk8s kubectl'"
+        state: present
+
+    - name: Resetar conexão SSH para aplicar novo grupo microk8s
+      meta: reset_connection
+
+    - name: Aguardar MicroK8s ficar pronto no nó
+      command: microk8s status --wait-ready
+      become_user: ubuntu
+      changed_when: false
+
+# ETAPA 2.2: Configuração exclusiva do Master
+- name: Configurar nó Master e habilitar addons
+  hosts: tag_Role_master
+  become: yes
+  tasks:
+    - name: Aguardar API server responder
+      command: microk8s kubectl get nodes
+      become_user: ubuntu
+      register: api_check
+      retries: 10
+      delay: 6
+      until: api_check.rc == 0
+      changed_when: false
+
+    - name: Habilitar addons dns e storage
+      command: microk8s enable dns storage
+      become_user: ubuntu
+
+    - name: Aguardar pods do sistema (kube-system) ficarem prontos
+      command: microk8s kubectl wait --for=condition=Ready pods --all -n kube-system --timeout=180s
+      become_user: ubuntu
+      changed_when: false
+
+    - name: Salvar kubeconfig em ~/.kube/config
+      shell: microk8s config > /home/ubuntu/.kube/config
+      become_user: ubuntu
+
+# ETAPA 2.3: Adição dos Workers ao Cluster (1 por vez)
+- name: Adicionar workers ao cluster MicroK8s
+  hosts: tag_Role_worker
+  become: yes
+  serial: 1
+  tasks:
+    - name: Verificar no Master se worker já está no cluster
+      shell: microk8s kubectl get nodes -o name
+      become_user: ubuntu
+      delegate_to: "{{ groups['tag_Role_master'][0] }}"
+      register: cluster_nodes
+      changed_when: false
+
+    - name: Definir fato de idempotência
+      set_fact:
+        already_in_cluster: "{{ ansible_hostname in cluster_nodes.stdout }}"
+
+    - name: Gerar token único de join no Master
+      shell: microk8s add-node --format short
+      become_user: ubuntu
+      delegate_to: "{{ groups['tag_Role_master'][0] }}"
+      register: join_command_output
+      when: not already_in_cluster
+
+    - name: Extrair comando de join
+      set_fact:
+        join_command: "{{ join_command_output.stdout_lines | select('match', '^microk8s join') | first }}"
+      when: not already_in_cluster
+
+    - name: Executar join no Worker
+      shell: "{{ join_command }}"
+      become_user: ubuntu
+      when: not already_in_cluster
+
+    - name: Aguardar Worker aparecer como Ready no Master
+      shell: microk8s kubectl get nodes {{ ansible_hostname }} -o name
+      become_user: ubuntu
+      delegate_to: "{{ groups['tag_Role_master'][0] }}"
+      register: node_check
+      retries: 12
+      delay: 5
+      until: node_check.rc == 0
+      when: not already_in_cluster
+
+# ETAPA 2.4: Deploy da Aplicação TodoList na ordem exigida
+- name: Realizar deploy da aplicação TodoList no cluster
+  hosts: tag_Role_master
+  become: yes
+  tasks:
+    - name: Copiar manifestos Kubernetes para o Master
+      copy:
+        src: ../kubernetes/
+        dest: "{{ k8s_manifests_dir }}/"
+        owner: ubuntu
+        group: ubuntu
+
+    - name: Aplicar PVC, ConfigMap e Secret
+      command: "microk8s kubectl apply -f {{ k8s_manifests_dir }}/{{ item }}"
+      become_user: ubuntu
+      loop:
+        - pvc.yaml
+        - configmap.yaml
+        - secret.yaml
+
+    - name: Aplicar Deployment e Service do PostgreSQL
+      command: "microk8s kubectl apply -f {{ k8s_manifests_dir }}/{{ item }}"
+      become_user: ubuntu
+      loop:
+        - postgres-deployment.yaml
+        - postgres-service.yaml
+
+    - name: Aguardar pod do PostgreSQL estar pronto
+      command: microk8s kubectl wait --for=condition=ready pod -l app=postgres --timeout=180s
+      become_user: ubuntu
+
+    - name: Executar Migration Job
+      command: "microk8s kubectl apply -f {{ k8s_manifests_dir }}/migrate-job.yaml"
+      become_user: ubuntu
+
+    - name: Aguardar conclusão do Migration Job
+      command: microk8s kubectl wait --for=condition=complete job/todolist-migrate --timeout=180s
+      become_user: ubuntu
+
+    - name: Aplicar Deployment (3 réplicas) e Service NodePort (30001) do TodoList
+      command: "microk8s kubectl apply -f {{ k8s_manifests_dir }}/{{ item }}"
+      become_user: ubuntu
+      loop:
+        - deployment.yaml
+        - service.yaml
